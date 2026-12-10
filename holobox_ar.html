@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#050a13">
+<title>HoloBox AR</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#050a13;color:#fff;font-family:system-ui,Arial;touch-action:none}
+#stage{position:fixed;inset:0;display:flex;background:#050a13}
+.eye{position:relative;width:50%;height:100%;overflow:hidden;background:#050a13}
+.eye video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+#gl{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#hud{position:fixed;z-index:5;top:8px;left:8px;right:8px;display:flex;justify-content:space-between;pointer-events:none;gap:8px}
+.pill{background:#081525d9;border:1px solid #78bde2aa;border-radius:12px;padding:7px 10px;font-size:12px;text-shadow:0 1px 3px #000}
+#buttons{position:fixed;z-index:10;right:8px;top:58px;display:flex;flex-direction:column;gap:7px}
+button{background:#10243a;color:white;border:1px solid #78bde2;border-radius:11px;padding:10px 12px;font-weight:700;font-size:13px}
+button:active{transform:scale(.97)}#vr.on{background:#075e53}
+#start{position:fixed;z-index:20;inset:0;background:#050a13f2;display:grid;place-items:center;padding:18px}
+.card{width:min(470px,100%);background:#0c192b;border:1px solid #4c7896;border-radius:18px;padding:20px;text-align:center}
+.card h1{margin:0 0 7px}.card p{font-size:14px;line-height:1.45;color:#d4e2f0}
+.card button{width:100%;padding:14px;background:#087b68;border:0;margin-top:7px;font-size:15px}
+#message{position:fixed;z-index:6;bottom:10px;left:50%;transform:translateX(-50%);white-space:nowrap;max-width:95%;overflow:hidden;text-overflow:ellipsis}
+#single{display:none}
+@media(orientation:portrait){#start:after{content:"Dica: vire o celular de lado para jogar.";position:absolute;bottom:12px;color:#b7c9dd;font-size:12px}}
+</style>
+</head>
+<body>
+<div id="stage">
+ <div class="eye"><video id="videoL" autoplay muted playsinline></video></div>
+ <div class="eye"><video id="videoR" autoplay muted playsinline></video></div>
+</div>
+<canvas id="gl"></canvas>
+<div id="hud">
+ <div class="pill">🥊 HOLOBOX AR<br><span id="status">Câmera ainda desligada</span></div>
+ <div class="pill">Acertos: <b id="score">0</b></div>
+</div>
+<div id="buttons">
+ <button id="vr" class="on">🥽 Óculos: LIGADO</button>
+ <button id="cam">📷 Ligar câmera</button>
+</div>
+<div id="message" class="pill">O saco 3D aparece no centro da sua visão.</div>
+<div id="start"><div class="card">
+<h1>🥽 HOLOBOX AR</h1>
+<p>Veja sua casa pela câmera e coloque um saco de pancada 3D no ambiente, como um holograma. A mão será rastreada e terá uma luva virtual.</p>
+<p><b>Importante:</b> abra este jogo por um endereço HTTPS no Chrome. Arquivos HTML abertos diretamente pelo gerenciador de arquivos normalmente não podem pedir acesso à câmera.</p>
+<button id="begin">INICIAR E PERMITIR CÂMERA</button>
+<p id="err" style="font-size:12px;color:#ffd18c"></p>
+</div></div>
+<video id="source" autoplay muted playsinline style="display:none"></video>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script>
+const source=document.getElementById('source'), left=document.getElementById('videoL'),right=document.getElementById('videoR');
+const statusEl=document.getElementById('status'),err=document.getElementById('err'),scoreEl=document.getElementById('score');
+let stream=null,vr=true,score=0,handPoints=[],previous=[],lastHit=0,mp=null,mpBusy=false;
+const gl=document.getElementById('gl'),ctx=gl.getContext('2d');
+function resize(){gl.width=innerWidth*devicePixelRatio;gl.height=innerHeight*devicePixelRatio;gl.style.width=innerWidth+'px';gl.style.height=innerHeight+'px';ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0)}
+addEventListener('resize',resize);resize();
+function setVR(){vr=!vr;document.getElementById('vr').classList.toggle('on',vr);document.getElementById('vr').textContent=vr?'🥽 Óculos: LIGADO':'🥽 Óculos: DESLIGADO';document.getElementById('stage').style.display='flex';document.querySelectorAll('.eye').forEach(e=>e.style.width=vr?'50%':'100%');document.querySelectorAll('.eye')[1].style.display=vr?'block':'none';}
+document.getElementById('vr').onclick=setVR;
+setVR();setVR();
+let renderer,scene,cameraL,cameraR,bag,bagPivot,clock;
+function init3D(){
+ if(!window.THREE)throw new Error('Não foi possível carregar o motor 3D. Confira a internet.');
+ renderer=new THREE.WebGLRenderer({alpha:true,antialias:true});
+ renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.setSize(innerWidth,innerHeight);
+ renderer.domElement.style.cssText='position:fixed;inset:0;width:100%;height:100%;z-index:2;pointer-events:none';
+ document.body.appendChild(renderer.domElement);
+ scene=new THREE.Scene();
+ scene.add(new THREE.HemisphereLight(0xcaf5ff,0x13243a,2));
+ const light=new THREE.PointLight(0x50eaff,35,12);light.position.set(0,2,3);scene.add(light);
+ const group=new THREE.Group();bagPivot=group;scene.add(group);
+ const mat=new THREE.MeshStandardMaterial({color:0x19cde5,metalness:.25,roughness:.25,transparent:true,opacity:.72,emissive:0x087b9b,emissiveIntensity:1.1});
+ const body=new THREE.Mesh(new THREE.CylinderGeometry(.48,.55,1.75,32,1),mat);body.position.y=0.1;group.add(body);
+ const capMat=new THREE.MeshStandardMaterial({color:0x9af8ff,emissive:0x28cde8,emissiveIntensity:2,transparent:true,opacity:.8});
+ for(const y of [-.77,.92]){const cap=new THREE.Mesh(new THREE.TorusGeometry(.48,.055,10,40),capMat);cap.rotation.x=Math.PI/2;cap.position.y=y;group.add(cap)}
+ const stripe=new THREE.Mesh(new THREE.TorusGeometry(.53,.025,8,40),capMat);stripe.rotation.x=Math.PI/2;stripe.position.y=.1;group.add(stripe);
+ const ring=new THREE.Mesh(new THREE.TorusGeometry(.8,.018,8,64),new THREE.MeshBasicMaterial({color:0x36eaff,transparent:true,opacity:.8}));ring.rotation.x=Math.PI/2;ring.position.y=-1.02;group.add(ring);
+ const stand=new THREE.Mesh(new THREE.CylinderGeometry(.08,.08,1.1,16),new THREE.MeshBasicMaterial({color:0x36eaff,transparent:true,opacity:.4}));stand.position.y=-1.42;group.add(stand);
+ const base=new THREE.Mesh(new THREE.CylinderGeometry(.65,.75,.12,32),new THREE.MeshBasicMaterial({color:0x36eaff,transparent:true,opacity:.45,wireframe:true}));base.position.y=-2;group.add(base);
+ // holographic scan lines
+ for(let i=0;i<9;i++){const line=new THREE.Mesh(new THREE.TorusGeometry(.49,.009,5,40),new THREE.MeshBasicMaterial({color:0x9af8ff,transparent:true,opacity:.28}));line.rotation.x=Math.PI/2;line.position.y=-.65+i*.18;group.add(line)}
+ bag=group;
+ cameraL=new THREE.PerspectiveCamera(58,innerWidth/(vr?2:1)/innerHeight,.1,100);cameraR=new THREE.PerspectiveCamera(58,innerWidth/(vr?2:1)/innerHeight,.1,100);
+ cameraL.position.set(-.035,0,5);cameraR.position.set(.035,0,5);
+ cameraL.lookAt(0,0,0);cameraR.lookAt(0,0,0);
+ animate();
+}
+function animate(){
+ requestAnimationFrame(animate);if(!renderer)return;
+ const t=performance.now()*.001;
+ if(bag){bag.position.y=.05+Math.sin(t*2)*.035;bag.rotation.y=Math.sin(t*.7)*.06;bag.rotation.z*=.92;bag.position.x*=.88;bag.scale.y=1+Math.sin(t*3)*.008}
+ const w=innerWidth,h=innerHeight;
+ renderer.setScissorTest(true);renderer.clear();
+ if(vr){
+   renderer.setViewport(0,0,Math.floor(w/2),h);renderer.setScissor(0,0,Math.floor(w/2),h);cameraL.aspect=(w/2)/h;cameraL.updateProjectionMatrix();renderer.render(scene,cameraL);
+   renderer.setViewport(Math.floor(w/2),0,Math.ceil(w/2),h);renderer.setScissor(Math.floor(w/2),0,Math.ceil(w/2),h);cameraR.aspect=(w/2)/h;cameraR.updateProjectionMatrix();renderer.render(scene,cameraR);
+ }else{renderer.setViewport(0,0,w,h);renderer.setScissor(0,0,w,h);cameraL.aspect=w/h;cameraL.updateProjectionMatrix();renderer.render(scene,cameraL)}
+ renderer.setScissorTest(false);
+}
+function glove(x,y,s=1){
+ ctx.save();ctx.translate(x,y);ctx.scale(s,s);
+ ctx.fillStyle='#e6a06e';ctx.fillRect(-8,14,16,21);
+ ctx.fillStyle='#ed304d';ctx.strokeStyle='#7c1328';ctx.lineWidth=3;
+ ctx.beginPath();ctx.ellipse(0,0,23,26,0,0,Math.PI*2);ctx.fill();ctx.stroke();
+ ctx.fillStyle='#ff8997';ctx.beginPath();ctx.ellipse(-7,-9,9,6,-.4,0,Math.PI*2);ctx.fill();
+ ctx.fillStyle='white';ctx.font='bold 9px system-ui';ctx.textAlign='center';ctx.fillText('BOX',0,4);ctx.restore();
+}
+function drawHands(){
+ ctx.clearRect(0,0,innerWidth,innerHeight);
+ for(const p of handPoints){
+   const x=p.x*innerWidth,y=p.y*innerHeight;
+   if(vr){glove(x/2,y,.8);glove(innerWidth/2+x/2,y,.8)}else glove(x,y,1);
+ }
+}
+function results(r){
+ handPoints=[];const now=performance.now(),all=r.multiHandLandmarks||[],next=[];
+ all.forEach((lm,i)=>{
+  const p={x:1-lm[9].x,y:lm[9].y};handPoints.push(p);
+  if(previous[i]){
+   const dx=p.x-previous[i].x,dy=p.y-previous[i].y,speed=Math.hypot(dx,dy);
+   if(speed>.045&&now-lastHit>500&&Math.abs(p.x-.5)<.43&&Math.abs(p.y-.5)<.43){
+    bag.position.x=Math.max(-.5,Math.min(.5,bag.position.x+dx*3));
+    bag.rotation.z=Math.max(-.35,Math.min(.35,bag.rotation.z+dx*2));
+    bag.scale.y=.82;score++;scoreEl.textContent=score;lastHit=now;
+   }
+  }next.push(p);
+ });
+ previous=next;if(all.length)statusEl.textContent='Mão detectada ✓';else statusEl.textContent='Câmera ligada — mostre a mão';
+ drawHands();
+}
+async function start(){
+ err.textContent='Solicitando permissão da câmera...';
+ try{
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('Câmera indisponível. Abra por HTTPS no Chrome.');
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720}}});
+  source.srcObject=stream;left.srcObject=stream;right.srcObject=stream;await source.play();await left.play();await right.play();
+  init3D();
+  if(!window.Hands)throw new Error('O rastreador de mãos não carregou. Confira a internet.');
+  mp=new Hands({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/hands/'+f});
+  mp.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.65,minTrackingConfidence:.6});
+  mp.onResults(results);
+  async function loop(){if(source.readyState>=2&&!mpBusy){mpBusy=true;try{await mp.send({image:source})}catch(e){}mpBusy=false}requestAnimationFrame(loop)}loop();
+  document.getElementById('start').style.display='none';statusEl.textContent='Câmera ligada — procurando mãos';err.textContent='';
+  try{if(screen.orientation&&screen.orientation.lock)await screen.orientation.lock('landscape')}catch(e){}
+  try{if(document.documentElement.requestFullscreen)await document.documentElement.requestFullscreen()}catch(e){}
+ }catch(e){
+  err.textContent=e.name==='NotAllowedError'?'Você bloqueou a câmera. Toque no cadeado do endereço > Permissões > Câmera > Permitir.':e.message;
+  statusEl.textContent='Não foi possível ligar a câmera';
+  if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}
+ }
+}
+document.getElementById('begin').onclick=start;
+document.getElementById('cam').onclick=start;
+</script>
+</body></html>
